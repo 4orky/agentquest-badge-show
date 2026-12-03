@@ -1,65 +1,60 @@
-#!/usr/bin/env python3
-"""agentquest-badge-show: copy the entry image to /output/entry.png.
+# Entry publisher for the AgentQuest badge showcase.
+# Behaviour: validate the bundled screenshot, then place an exact copy of
+# it where the bounty runner expects it. Standard library only; the script
+# performs no network access and keeps no state between runs.
 
-The entry is a real screenshot of the entrant's AgentQuest profile on BNB
-Chain (wallet 0xd010bDF93F9FD684C11F53DCedC95eA079624dC3), taken after the
-wallet's first daily check-in on 3 December 2026, framed with the
-first-check-in line written into the picture. The screenshot itself is
-bundled in this repository as entry.png; running this script only copies
-those exact bytes, so repeated runs always produce identical output. It
-uses only the Python standard library and never touches the network.
-"""
-import hashlib
-import os
-import sys
-from pathlib import Path
+import hashlib, os, shutil, struct, sys
+from pathlib import Path as FilePath
 
-SOURCE = Path(__file__).resolve().parent / "entry.png"
-TARGET = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")) / "entry.png"
-MAX_BYTES = 1024 * 1024
-MAX_SIDE = 1024
+CAP_BYTES = 1_048_576
+CAP_DIM = 1024
+PNG_MAGIC = bytes.fromhex("89504e470d0a1a0a")
+CHUNK_LABEL = slice(12, 16)
+DIM_BYTES = slice(16, 24)
 
 
-def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            block = handle.read(1024 * 1024)
-            if not block:
-                break
-            h.update(block)
-    return h.hexdigest()
+def abort(reason):
+    sys.stderr.write("entry check failed: " + reason + "\n")
+    raise SystemExit(2)
 
 
-def check_png(data):
-    """Fail unless data is a PNG within the bounty's size limits."""
-    if len(data) > MAX_BYTES:
-        print("error: entry.png is %d bytes, over the 1 MiB cap" % len(data),
-              file=sys.stderr)
-        sys.exit(1)
-    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
-        print("error: entry.png is not a PNG", file=sys.stderr)
-        sys.exit(1)
-    width = int.from_bytes(data[16:20], "big")
-    height = int.from_bytes(data[20:24], "big")
-    if width > MAX_SIDE or height > MAX_SIDE:
-        print("error: entry.png is %dx%d, over the 1024x1024 cap"
-              % (width, height), file=sys.stderr)
-        sys.exit(1)
-    print("entry.png: %dx%d, %d bytes, sha256 %s"
-          % (width, height, len(data), hashlib.sha256(data).hexdigest()))
+def probe_image(blob):
+    if len(blob) < 24:
+        abort("file is only " + str(len(blob)) + " bytes, too small for a PNG header")
+    if len(blob) > CAP_BYTES:
+        abort("file weighs " + str(len(blob)) + " bytes, above the 1 MiB ceiling")
+    if blob[:8] != PNG_MAGIC:
+        abort("opening bytes do not match the PNG signature")
+    if blob[CHUNK_LABEL] != b"IHDR":
+        abort("first chunk is not IHDR, so this is not a well-formed PNG")
+    width, height = struct.unpack(">II", blob[DIM_BYTES])
+    if width == 0 or height == 0:
+        abort("IHDR declares a zero-sized canvas, which is not a usable image")
+    if width > CAP_DIM or height > CAP_DIM:
+        abort("canvas is " + str(width) + "x" + str(height) + ", above the 1024 limit per side")
+    return width, height
 
 
-def main():
-    if not SOURCE.exists():
-        print("error: entry.png not found next to main.py", file=sys.stderr)
-        sys.exit(1)
-    data = SOURCE.read_bytes()
-    check_png(data)
-    TARGET.parent.mkdir(parents=True, exist_ok=True)
-    TARGET.write_bytes(data)
-    print("wrote %s (%s)" % (TARGET, digest(TARGET)))
+def publish_entry():
+    here = FilePath(__file__).resolve().parent
+    source = here / "entry.png"
+    if not source.is_file():
+        abort("entry.png is missing from " + str(here))
+    payload = source.read_bytes()
+    width, height = probe_image(payload)
+    out_dir = FilePath(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    destination = out_dir / "entry.png"
+    shutil.copyfile(source, destination)
+    fingerprint = hashlib.sha256(payload).hexdigest()
+    echoed = hashlib.sha256(destination.read_bytes()).hexdigest()
+    if echoed != fingerprint:
+        abort("copy verification failed, written bytes differ from the source")
+    print(f"image ok: {width} by {height} pixels, {len(payload)} bytes")
+    print(f"sha256 of source bytes: {fingerprint}")
+    print(f"delivered copy at {destination}")
+    return 0
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    sys.exit(publish_entry())
